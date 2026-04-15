@@ -5,6 +5,7 @@ import {
   Bot,
   Clock3,
   Code2,
+  ScrollText,
   Sparkles,
   Settings2,
   Waves,
@@ -45,6 +46,14 @@ const featureCards = [
     description:
       "Denoise microphone or uploaded audio and export clean WAV files.",
     cta: "Open Noise Lab",
+  },
+  {
+    title: "Summary",
+    href: "/summary",
+    icon: ScrollText,
+    description:
+      "Animate character dialogue, sentiment, and environment from cleaned transcript sessions.",
+    cta: "Open Summary",
   },
   {
     title: "Settings",
@@ -121,6 +130,11 @@ export default function HomePage() {
               <Link href="/history">
                 <Button variant="secondary" className="h-11 px-5">
                   View Saved Sessions
+                </Button>
+              </Link>
+              <Link href="/summary">
+                <Button variant="secondary" className="h-11 px-5">
+                  Open Summary
                 </Button>
               </Link>
             </CardContent>

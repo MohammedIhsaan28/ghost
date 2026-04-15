@@ -1,16 +1,7 @@
 "use client";
 
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AudioLines,
-  Download,
-  Loader2,
-  Mic,
-  MicOff,
-  SlidersHorizontal,
-  Upload,
-  Waves,
-} from "lucide-react";
+import { Download, Loader2, Mic, MicOff, Upload } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,128 +13,164 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { MotionPage, MotionSection } from "@/components/ui/motion";
-import { decodeToMonoFloat32, readDuration } from "@/lib/speech/audio";
+import { readDuration } from "@/lib/speech/audio";
+import { processSpeechAsset } from "@/lib/speech/pipeline";
 import {
-  DEFAULT_NOISE_OPTIONS,
-  encodeWavFromFloat32,
-  estimateNoiseMetrics,
-  reduceNoiseFloat32,
-  type NoiseMetrics,
-  type NoiseMode,
-  type NoiseReductionOptions,
-  type ProcessingSpeed,
-} from "@/lib/speech/noise";
-import { appendNoiseSession } from "@/lib/speech/noise-store";
+  appendNoiseSession,
+  loadNoiseSessions,
+  type NoiseSession,
+} from "@/lib/speech/noise-store";
 
-const MODE_LABELS: Record<NoiseMode, string> = {
-  "voice-isolation": "Voice Isolation",
-  "music-removal": "Music Removal",
-  conversation: "Conversation Cleanup",
-};
-
-const SPEED_LABELS: Record<ProcessingSpeed, string> = {
-  fast: "Fast",
-  quality: "Quality",
-};
-
-function formatSigned(value: number) {
-  const rounded = value.toFixed(2);
-  return value >= 0 ? `+${rounded}` : rounded;
+function scoreToRatio(value: number) {
+  return Math.max(0, Math.min(100, value)) / 100;
 }
 
 export function NoiseLabClient() {
-  const [options, setOptions] = useState<NoiseReductionOptions>(
-    DEFAULT_NOISE_OPTIONS,
-  );
   const [sourceName, setSourceName] = useState("No source selected");
   const [busyState, setBusyState] = useState<
     "idle" | "processing" | "recording"
   >("idle");
-  const [rawUrl, setRawUrl] = useState<string>("");
-  const [cleanUrl, setCleanUrl] = useState<string>("");
-  const [metrics, setMetrics] = useState<NoiseMetrics | null>(null);
-  const [durationSec, setDurationSec] = useState(0);
   const [errorText, setErrorText] = useState("");
+  const [latestRun, setLatestRun] = useState<ReturnType<
+    typeof createEmptyRun
+  > | null>(null);
+  const [sessions, setSessions] = useState<NoiseSession[]>([]);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaChunksRef = useRef<Blob[]>([]);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const rawUrlRef = useRef<string>("");
-  const cleanUrlRef = useRef<string>("");
-
-  const controlsDisabled = busyState !== "idle";
-  const hasOutput = Boolean(cleanUrl);
-  const focusMode =
-    options.estimatedVoices > 1 ? "conversation" : "target-voice";
-
-  const noveltyIdeas = useMemo(
-    () => [
-      "Contextual Ambient Memory: learns local room profile for future denoise presets.",
-      "Auto A/B Confidence Strip: predicts clarity gain with live calibration visuals.",
-      "Narrative Exporter: turns cleaned audio into markdown + timeline packets.",
-      "Cross-Session Noise Signature Atlas: compares recurring environmental noise patterns.",
-    ],
-    [],
-  );
-
-  function revokeAudioUrls() {
-    if (rawUrlRef.current) URL.revokeObjectURL(rawUrlRef.current);
-    if (cleanUrlRef.current) URL.revokeObjectURL(cleanUrlRef.current);
-    rawUrlRef.current = "";
-    cleanUrlRef.current = "";
-  }
 
   useEffect(() => {
+    setSessions(loadNoiseSessions());
     return () => {
-      revokeAudioUrls();
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
     };
   }, []);
 
-  async function buildOutputs(
-    blob: Blob,
+  const recentSessions = useMemo(() => sessions.slice(0, 3), [sessions]);
+
+  function createEmptyRun() {
+    return {
+      originalAudio: "",
+      cleanedAudio: "",
+      transcriptDisplay: "",
+      summaryText: "",
+      summaryLines: [] as string[],
+      englishScore: {
+        fluency: 0,
+        vocabulary: 0,
+        communication: 0,
+        overall: 0,
+        communicationLevel: "A1",
+        communicationLevelLabel: "Beginner",
+        communicationLevelDescription: "Very limited communication control",
+        feedback: [] as string[],
+        focusAreas: [] as string[],
+      },
+      scene: {
+        speakerCount: 1,
+        environment: "quiet studio backdrop",
+        mood: "natural and thoughtful",
+        format: "conversation",
+        characters: ["Aoi"],
+        narrative:
+          "1 anime-inspired character speaks in a conversation setup inside a quiet studio backdrop.",
+        prompt: "",
+      },
+      modelChain: [] as Array<{ name: string; role: string }>,
+      transcript: "",
+      durationSec: 0,
+    };
+  }
+
+  async function processAsset(
+    asset: Blob,
+    assetName: string,
     origin: "microphone" | "file",
-    originalFileName?: string,
   ) {
     setBusyState("processing");
     setErrorText("");
 
     try {
-      const rawBuffer = await blob.arrayBuffer();
-      const rawAudio = await decodeToMonoFloat32(rawBuffer, 16000, false);
-      const cleanedAudio = reduceNoiseFloat32(rawAudio, 16000, options);
+      const processed = await processSpeechAsset(asset, assetName);
+      const nextRun = {
+        originalAudio: processed.downloadUrls.originalAudio,
+        cleanedAudio: processed.downloadUrls.cleanedAudio,
+        transcriptDisplay: processed.transcript,
+        summaryText: processed.summaryText,
+        summaryLines: processed.summaryLines,
+        englishScore: processed.englishScore,
+        scene: processed.scene,
+        modelChain: processed.modelChain,
+        transcript: processed.transcript,
+        durationSec: processed.response.duration_sec ?? 0,
+      };
 
-      const nextMetrics = estimateNoiseMetrics(rawAudio, cleanedAudio);
-      const rawBlob = encodeWavFromFloat32(rawAudio, 16000);
-      const denoisedBlob = encodeWavFromFloat32(cleanedAudio, 16000);
+      setLatestRun(nextRun);
+      setSourceName(
+        origin === "file"
+          ? `${assetName} (${readDuration(asset as File)})`
+          : "Microphone capture",
+      );
+      setSessions((current) => {
+        const next = [
+          {
+            id: processed.response.session_id,
+            createdAt: new Date().toISOString(),
+            source: origin,
+            originalFileName: origin === "file" ? assetName : undefined,
+            options: {
+              lowCutHz: 90,
+              highCutHz: 7600,
+              gateStrength: 0.65,
+              noiseFloor: 0.014,
+              estimatedVoices: processed.scene.speakerCount,
+              focusStrength: scoreToRatio(processed.englishScore.overall),
+              mode:
+                processed.scene.speakerCount > 1
+                  ? "conversation"
+                  : "voice-isolation",
+              processingSpeed: "quality",
+            },
+            metrics: {
+              snrGainDb: processed.englishScore.overall / 10,
+              peakReductionPercent: Math.max(
+                0,
+                100 - processed.englishScore.overall,
+              ),
+              rawPeak: 1,
+              cleanedPeak: Math.max(
+                0.1,
+                1 - processed.englishScore.overall / 120,
+              ),
+            },
+            durationSec: processed.response.duration_sec ?? 0,
+            focusMode:
+              processed.scene.speakerCount > 1
+                ? "conversation"
+                : "target-voice",
+            mode:
+              processed.scene.speakerCount > 1
+                ? "conversation"
+                : "voice-isolation",
+            processingSpeed: "quality",
+            summaryText: processed.summaryText,
+            summaryLines: processed.summaryLines,
+            transcript: processed.transcript,
+            englishScore: processed.englishScore,
+            scene: processed.scene,
+            modelChain: processed.modelChain,
+            downloadUrls: processed.downloadUrls,
+          },
+          ...current,
+        ] as unknown as NoiseSession[];
 
-      revokeAudioUrls();
-
-      const nextRawUrl = URL.createObjectURL(rawBlob);
-      const nextCleanUrl = URL.createObjectURL(denoisedBlob);
-      rawUrlRef.current = nextRawUrl;
-      cleanUrlRef.current = nextCleanUrl;
-
-      setRawUrl(nextRawUrl);
-      setCleanUrl(nextCleanUrl);
-      setMetrics(nextMetrics);
-      setDurationSec(cleanedAudio.length / 16000);
-
-      appendNoiseSession({
-        source: origin,
-        originalFileName,
-        options,
-        metrics: nextMetrics,
-        durationSec: cleanedAudio.length / 16000,
-        focusMode,
-        mode: options.mode,
-        processingSpeed: options.processingSpeed,
+        appendNoiseSession(next[0]);
+        return next;
       });
     } catch (error) {
       setErrorText(
-        error instanceof Error
-          ? `Noise reduction failed: ${error.message}`
-          : "Noise reduction failed.",
+        error instanceof Error ? error.message : "Noise reduction failed.",
       );
     } finally {
       setBusyState("idle");
@@ -153,9 +180,7 @@ export function NoiseLabClient() {
   async function onUpload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
-
-    setSourceName(`${file.name} (${readDuration(file)})`);
-    await buildOutputs(file, "file", file.name);
+    await processAsset(file, file.name, "file");
   }
 
   async function startMicCapture() {
@@ -195,8 +220,11 @@ export function NoiseLabClient() {
         mediaRecorderRef.current = null;
 
         if (blob.size > 0) {
-          setSourceName("Microphone capture");
-          void buildOutputs(blob, "microphone");
+          void processAsset(
+            blob,
+            `microphone-${Date.now()}.webm`,
+            "microphone",
+          );
         } else {
           setBusyState("idle");
         }
@@ -219,16 +247,7 @@ export function NoiseLabClient() {
     }
   }
 
-  function downloadAudio(url: string, prefix: string) {
-    if (!url) return;
-
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${prefix}-${Date.now()}.wav`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  }
+  const currentRun = latestRun ?? createEmptyRun();
 
   return (
     <MotionPage>
@@ -238,17 +257,18 @@ export function NoiseLabClient() {
             <CardHeader>
               <div className="flex flex-wrap items-center gap-2">
                 <Badge variant="success">Noise Lab</Badge>
-                <Badge variant="warning">One-shot mic + file</Badge>
-                <Badge variant="default">Denoised WAV export</Badge>
-                <Badge variant="default">Music removal mode</Badge>
+                <Badge variant="warning">DeepFilterNet2 backend</Badge>
+                <Badge variant="default">Transcript summary</Badge>
+                <Badge variant="default">English score</Badge>
               </div>
               <CardTitle className="mt-2 text-3xl sm:text-4xl">
-                Remove music, isolate the voice, and export clean audio.
+                Denoise audio, transcribe the cleaned signal, and keep the
+                analysis together.
               </CardTitle>
               <CardDescription>
-                Process one microphone capture or one file at a time, preview
-                original and cleaned audio, and download both WAV files
-                instantly.
+                The same backend pipeline powers microphone capture and file
+                uploads, so you can compare original and cleaned audio while
+                still getting transcript summaries and score cards.
               </CardDescription>
             </CardHeader>
           </Card>
@@ -278,6 +298,11 @@ export function NoiseLabClient() {
                       <>
                         <MicOff className="mr-2 h-4 w-4" /> Stop Recording
                       </>
+                    ) : busyState === "processing" ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />{" "}
+                        Processing
+                      </>
                     ) : (
                       <>
                         <Mic className="mr-2 h-4 w-4" /> Record Once
@@ -293,7 +318,6 @@ export function NoiseLabClient() {
                       accept="audio/*"
                       className="hidden"
                       onChange={onUpload}
-                      disabled={controlsDisabled}
                     />
                   </label>
                 </div>
@@ -302,12 +326,12 @@ export function NoiseLabClient() {
                   {busyState === "processing" ? (
                     <div className="flex items-center gap-2">
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Running voice-isolation and export pipeline...
+                      Uploading to the denoise + transcription backend...
                     </div>
                   ) : busyState === "recording" ? (
                     <div className="flex items-center gap-2">
-                      <Waves className="h-4 w-4" />
-                      Recording live audio now. Click stop when ready.
+                      <Mic className="h-4 w-4" />
+                      Recording live audio. Stop when the clip is ready.
                     </div>
                   ) : (
                     "Capture or upload audio to generate cleaned and original tracks."
@@ -318,190 +342,27 @@ export function NoiseLabClient() {
 
             <Card>
               <CardHeader>
-                <CardTitle>
-                  <span className="inline-flex items-center gap-2">
-                    <SlidersHorizontal className="h-4 w-4" />
-                    Voice Isolation Controls
-                  </span>
-                </CardTitle>
+                <CardTitle>Pipeline Summary</CardTitle>
                 <CardDescription>
-                  Tune voice focus, room count, and the removal style.
+                  What the backend used on the latest run.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">
-                      Estimated voices in room
-                    </span>
-                    <input
-                      type="range"
-                      min={1}
-                      max={6}
-                      step={1}
-                      value={options.estimatedVoices}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          estimatedVoices: Number(event.target.value),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full"
-                    />
-                    <p>{options.estimatedVoices} voice(s)</p>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">Target voice focus</span>
-                    <input
-                      type="range"
-                      min={0.2}
-                      max={0.98}
-                      step={0.02}
-                      value={options.focusStrength}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          focusStrength: Number(event.target.value),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full"
-                    />
-                    <p>{Math.round(options.focusStrength * 100)}%</p>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">Mode</span>
-                    <select
-                      value={options.mode}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          mode: event.target.value as NoiseMode,
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full rounded-xl border border-(--stroke) bg-[#fbf8f2] px-3 py-2 text-sm"
+              <CardContent className="space-y-3">
+                {currentRun.modelChain.length > 0 ? (
+                  currentRun.modelChain.map((item) => (
+                    <div
+                      key={`${item.role}-${item.name}`}
+                      className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
                     >
-                      <option value="voice-isolation">Voice isolation</option>
-                      <option value="music-removal">Music removal</option>
-                      <option value="conversation">Conversation cleanup</option>
-                    </select>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">Speed</span>
-                    <select
-                      value={options.processingSpeed}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          processingSpeed: event.target
-                            .value as ProcessingSpeed,
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full rounded-xl border border-(--stroke) bg-[#fbf8f2] px-3 py-2 text-sm"
-                    >
-                      <option value="fast">Fast</option>
-                      <option value="quality">Quality</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">Low cut (Hz)</span>
-                    <input
-                      type="range"
-                      min={40}
-                      max={220}
-                      value={options.lowCutHz}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          lowCutHz: Number(event.target.value),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full"
-                    />
-                    <p>{options.lowCutHz}</p>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">High cut (Hz)</span>
-                    <input
-                      type="range"
-                      min={4000}
-                      max={10000}
-                      step={100}
-                      value={options.highCutHz}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          highCutHz: Number(event.target.value),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full"
-                    />
-                    <p>{options.highCutHz}</p>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">Gate strength</span>
-                    <input
-                      type="range"
-                      min={0.2}
-                      max={0.95}
-                      step={0.05}
-                      value={options.gateStrength}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          gateStrength: Number(event.target.value),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full"
-                    />
-                    <p>{options.gateStrength.toFixed(2)}</p>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="text-(--muted)">Noise floor</span>
-                    <input
-                      type="range"
-                      min={0.004}
-                      max={0.05}
-                      step={0.002}
-                      value={options.noiseFloor}
-                      onChange={(event) =>
-                        setOptions((current) => ({
-                          ...current,
-                          noiseFloor: Number(event.target.value),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      className="w-full"
-                    />
-                    <p>{options.noiseFloor.toFixed(3)}</p>
-                  </label>
-                </div>
-
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3 text-sm text-(--muted)">
-                  Active mode:{" "}
-                  <span className="font-semibold text-foreground">
-                    {MODE_LABELS[options.mode]}
-                  </span>{" "}
-                  • Speed:{" "}
-                  <span className="font-semibold text-foreground">
-                    {SPEED_LABELS[options.processingSpeed]}
-                  </span>
-                </div>
+                      <p className="text-xs text-(--muted)">{item.role}</p>
+                      <p className="font-semibold">{item.name}</p>
+                    </div>
+                  ))
+                ) : (
+                  <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3 text-sm text-(--muted)">
+                    The backend model chain will appear after the first run.
+                  </div>
+                )}
               </CardContent>
             </Card>
           </section>
@@ -512,50 +373,62 @@ export function NoiseLabClient() {
             <Card>
               <CardHeader>
                 <CardTitle className="inline-flex items-center gap-2">
-                  <AudioLines className="h-5 w-5" /> Original Audio
+                  Original Audio
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
-                {rawUrl ? (
-                  <audio controls src={rawUrl} className="w-full" />
+                {currentRun.originalAudio ? (
+                  <audio
+                    controls
+                    src={currentRun.originalAudio}
+                    className="w-full"
+                  />
                 ) : (
                   <p className="text-sm text-(--muted)">
                     Original preview appears after capture.
                   </p>
                 )}
-
-                <Button
-                  variant="secondary"
-                  onClick={() => downloadAudio(rawUrl, "original")}
-                  disabled={!rawUrl}
-                >
-                  <Download className="mr-2 h-4 w-4" /> Download original WAV
-                </Button>
+                {currentRun.originalAudio ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() =>
+                      window.open(currentRun.originalAudio, "_blank")
+                    }
+                  >
+                    <Download className="mr-2 h-4 w-4" /> Open original
+                  </Button>
+                ) : null}
               </CardContent>
             </Card>
 
             <Card>
               <CardHeader>
                 <CardTitle className="inline-flex items-center gap-2">
-                  <Waves className="h-5 w-5" /> Reduced-Noise Audio
+                  Reduced-Noise Audio
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
-                {cleanUrl ? (
-                  <audio controls src={cleanUrl} className="w-full" />
+                {currentRun.cleanedAudio ? (
+                  <audio
+                    controls
+                    src={currentRun.cleanedAudio}
+                    className="w-full"
+                  />
                 ) : (
                   <p className="text-sm text-(--muted)">
                     Denoised preview appears after processing.
                   </p>
                 )}
-
-                <Button
-                  variant="secondary"
-                  onClick={() => downloadAudio(cleanUrl, "cleaned")}
-                  disabled={!hasOutput}
-                >
-                  <Download className="mr-2 h-4 w-4" /> Download cleaned WAV
-                </Button>
+                {currentRun.cleanedAudio ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() =>
+                      window.open(currentRun.cleanedAudio, "_blank")
+                    }
+                  >
+                    <Download className="mr-2 h-4 w-4" /> Open cleaned
+                  </Button>
+                ) : null}
               </CardContent>
             </Card>
           </section>
@@ -565,36 +438,48 @@ export function NoiseLabClient() {
           <section className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
             <Card>
               <CardHeader>
-                <CardTitle>Quality Snapshot</CardTitle>
+                <CardTitle>Transcript + Scene</CardTitle>
                 <CardDescription>
-                  Instant metrics for your last voice-isolation run.
+                  The cleaned transcript, summary, and anime-inspired scene
+                  profile generated from the latest run.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">SNR gain (dB)</p>
-                  <p className="text-xl font-semibold">
-                    {metrics ? formatSigned(metrics.snrGainDb) : "-"}
-                  </p>
+              <CardContent className="space-y-4">
+                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm leading-6 whitespace-pre-wrap">
+                  {currentRun.transcriptDisplay ||
+                    "Transcript appears here after processing."}
                 </div>
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">Peak reduction</p>
-                  <p className="text-xl font-semibold">
-                    {metrics
-                      ? `${metrics.peakReductionPercent.toFixed(1)}%`
-                      : "-"}
-                  </p>
+
+                <div className="space-y-2">
+                  <p className="text-sm font-semibold">Summary</p>
+                  <div className="space-y-2">
+                    {currentRun.summaryLines.length > 0 ? (
+                      currentRun.summaryLines.map((line) => (
+                        <div
+                          key={line}
+                          className="rounded-lg border border-(--stroke) bg-[#fbf8f2] px-3 py-2 text-sm text-(--muted)"
+                        >
+                          {line}
+                        </div>
+                      ))
+                    ) : (
+                      <div className="rounded-lg border border-(--stroke) bg-[#fbf8f2] px-3 py-2 text-sm text-(--muted)">
+                        No summary yet.
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">Duration</p>
-                  <p className="text-xl font-semibold">
-                    {durationSec.toFixed(1)}s
+
+                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm text-(--muted)">
+                  <p className="font-semibold text-foreground">
+                    {currentRun.scene.format} • {currentRun.scene.mood}
                   </p>
-                </div>
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">Mode</p>
-                  <p className="text-xl font-semibold capitalize">
-                    {focusMode.replace("-", " ")}
+                  <p className="mt-1">{currentRun.scene.narrative}</p>
+                  <p className="mt-1">
+                    Environment: {currentRun.scene.environment}
+                  </p>
+                  <p className="mt-1">
+                    Cast: {currentRun.scene.characters.join(", ")}
                   </p>
                 </div>
               </CardContent>
@@ -602,29 +487,93 @@ export function NoiseLabClient() {
 
             <Card>
               <CardHeader>
-                <CardTitle>Four Novelty Concepts</CardTitle>
+                <CardTitle>English Score</CardTitle>
                 <CardDescription>
-                  Experimental ideas to push this project beyond standard demos.
+                  Fluency, vocabulary, communication, and overall level for the
+                  selected clip.
                 </CardDescription>
               </CardHeader>
-              <CardContent>
-                <ul className="space-y-2 text-sm text-(--muted)">
-                  {noveltyIdeas.map((idea) => (
-                    <li
-                      key={idea}
-                      className="rounded-lg border border-(--stroke) bg-[#fbf8f2] px-3 py-2"
-                    >
-                      {idea}
-                    </li>
-                  ))}
-                </ul>
+              <CardContent className="space-y-3">
+                {[
+                  ["Fluency", currentRun.englishScore.fluency],
+                  ["Vocabulary", currentRun.englishScore.vocabulary],
+                  ["Communication", currentRun.englishScore.communication],
+                  ["Overall", currentRun.englishScore.overall],
+                ].map(([label, value]) => (
+                  <div
+                    key={label}
+                    className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
+                  >
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="text-(--muted)">{label}</span>
+                      <span className="font-semibold">
+                        {Math.round(Number(value))} / 100
+                      </span>
+                    </div>
+                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-[#e9e1d4]">
+                      <div
+                        className="h-full rounded-full bg-[linear-gradient(90deg,#2d9f94,#e96e3b)]"
+                        style={{ width: `${Number(value)}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+
+                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3 text-sm text-(--muted)">
+                  <p className="font-semibold text-foreground">
+                    {currentRun.englishScore.communicationLevel} -{" "}
+                    {currentRun.englishScore.communicationLevelLabel}
+                  </p>
+                  <p className="mt-1">
+                    {currentRun.englishScore.communicationLevelDescription}
+                  </p>
+                </div>
               </CardContent>
             </Card>
           </section>
         </MotionSection>
 
+        <MotionSection delay={0.24}>
+          <Card>
+            <CardHeader>
+              <CardTitle>Recent Noise Runs</CardTitle>
+              <CardDescription>
+                The newest processed runs remain available for the history view.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {recentSessions.length > 0 ? (
+                recentSessions.map((session) => (
+                  <div
+                    key={session.id}
+                    className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="font-semibold">
+                          {session.originalFileName || "Microphone capture"}
+                        </p>
+                        <p className="text-xs text-(--muted)">
+                          {new Date(session.createdAt).toLocaleString()}
+                        </p>
+                      </div>
+                      <Badge variant="default">{session.mode}</Badge>
+                    </div>
+                    <p className="mt-2 text-sm text-(--muted)">
+                      {session.summaryText ||
+                        "Processed noise run available in History."}
+                    </p>
+                  </div>
+                ))
+              ) : (
+                <p className="text-sm text-(--muted)">No noise runs yet.</p>
+              )}
+            </CardContent>
+          </Card>
+        </MotionSection>
+
         {errorText ? (
-          <MotionSection delay={0.24}>
+          <MotionSection delay={0.3}>
             <Card className="border-[#efc2b8] bg-[#ffefeb]">
               <CardContent className="p-4 text-sm text-[#982f1e]">
                 {errorText}

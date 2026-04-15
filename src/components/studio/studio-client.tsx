@@ -5,7 +5,6 @@ import {
   ArrowUpRight,
   Copy,
   Download,
-  Code2,
   Loader2,
   Mic,
   MicOff,
@@ -23,17 +22,11 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { MotionPage, MotionSection } from "@/components/ui/motion";
+import { readDuration } from "@/lib/speech/audio";
 import {
-  decodeToMonoFloat32,
-  micErrorMessage,
-  readDuration,
-} from "@/lib/speech/audio";
-import { transcribeFloat32 } from "@/lib/speech/asr";
-import {
-  DEFAULT_NOISE_OPTIONS,
-  encodeWavFromFloat32,
-  reduceNoiseFloat32,
-} from "@/lib/speech/noise";
+  processSpeechAsset,
+  type ProcessedSpeechAsset,
+} from "@/lib/speech/pipeline";
 import { loadSpeechPreferences } from "@/lib/speech/preferences";
 import {
   appendTranscriptSession,
@@ -43,289 +36,131 @@ import {
 } from "@/lib/speech/store";
 import { formatTranscriptForDisplay } from "@/lib/speech/text";
 
-type SpeechRecognitionCtor = new () => SpeechRecognition;
+function formatScore(value: number) {
+  return `${Math.max(0, Math.min(100, Math.round(value)))} / 100`;
+}
 
-declare global {
-  interface Window {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  }
-
-  interface SpeechRecognitionEvent extends Event {
-    readonly resultIndex: number;
-    readonly results: SpeechRecognitionResultList;
-  }
-
-  interface SpeechRecognitionErrorEvent extends Event {
-    readonly error: string;
-  }
-
-  interface SpeechRecognition extends EventTarget {
-    lang: string;
-    interimResults: boolean;
-    continuous: boolean;
-    onresult: ((event: SpeechRecognitionEvent) => void) | null;
-    onerror: ((event: SpeechRecognitionErrorEvent) => void) | null;
-    onend: (() => void) | null;
-    start(): void;
-    stop(): void;
-  }
+function mapEngine(source: "microphone" | "file") {
+  return source === "microphone" ? "local" : "file";
 }
 
 export function StudioClient() {
-  const [liveText, setLiveText] = useState("");
-  const [liveStatus, setLiveStatus] = useState<
-    "idle" | "starting" | "recording" | "stopping" | "transcribing"
-  >("idle");
-  const [micEngine, setMicEngine] = useState<"local" | "browser">("local");
-  const [fileName, setFileName] = useState("");
-  const [fileStatus, setFileStatus] = useState<
-    "idle" | "preparing" | "transcribing" | "done"
-  >("idle");
-  const [fileText, setFileText] = useState("");
-  const [liveRawAudioUrl, setLiveRawAudioUrl] = useState("");
-  const [liveCleanAudioUrl, setLiveCleanAudioUrl] = useState("");
-  const [fileRawAudioUrl, setFileRawAudioUrl] = useState("");
-  const [fileCleanAudioUrl, setFileCleanAudioUrl] = useState("");
+  const [status, setStatus] = useState<"idle" | "recording" | "processing">(
+    "idle",
+  );
+  const [fileStatus, setFileStatus] = useState<"idle" | "processing">("idle");
+  const [fileName, setFileName] = useState("No file selected");
   const [errorText, setErrorText] = useState("");
-  const [preferences, setPreferences] = useState(loadSpeechPreferences());
   const [sessions, setSessions] = useState<TranscriptSession[]>([]);
   const [hydrated, setHydrated] = useState(false);
-  const [copyState, setCopyState] = useState<"idle" | "copied">("idle");
+  const [currentRun, setCurrentRun] = useState<ProcessedSpeechAsset | null>(
+    null,
+  );
+  const [preferences] = useState(loadSpeechPreferences());
 
-  const recognitionRef = useRef<SpeechRecognition | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaChunksRef = useRef<Blob[]>([]);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const liveTextRef = useRef("");
-  const stopRequestedRef = useRef(false);
-  const liveUrlRefs = useRef({ raw: "", clean: "" });
-  const fileUrlRefs = useRef({ raw: "", clean: "" });
-
-  const isListening = liveStatus === "recording";
-  const isBusy = liveStatus === "starting" || liveStatus === "transcribing";
-  const latestSession = sessions[0] ?? null;
-
-  const latestTranscript = useMemo(
-    () =>
-      latestSession
-        ? formatTranscriptForDisplay(latestSession.transcript) ||
-          latestSession.transcript
-        : "",
-    [latestSession],
-  );
-  const liveTranscript = useMemo(
-    () => formatTranscriptForDisplay(liveText) || liveText,
-    [liveText],
-  );
-  const fileTranscript = useMemo(
-    () => formatTranscriptForDisplay(fileText) || fileText,
-    [fileText],
-  );
-  const recentSessions = useMemo(() => sessions.slice(0, 3), [sessions]);
 
   useEffect(() => {
-    setPreferences(loadSpeechPreferences());
     setSessions(loadTranscriptSessions());
     setHydrated(true);
-  }, []);
-
-  useEffect(() => {
-    liveTextRef.current = liveText;
-  }, [liveText]);
-
-  useEffect(() => {
-    const liveUrls = liveUrlRefs.current;
-    const fileUrls = fileUrlRefs.current;
 
     return () => {
-      if (liveUrls.raw) URL.revokeObjectURL(liveUrls.raw);
-      if (liveUrls.clean) URL.revokeObjectURL(liveUrls.clean);
-      if (fileUrls.raw) URL.revokeObjectURL(fileUrls.raw);
-      if (fileUrls.clean) URL.revokeObjectURL(fileUrls.clean);
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
     };
   }, []);
 
-  function replaceAudioUrls(
-    target: "live" | "file",
-    rawUrl: string,
-    cleanUrl: string,
-  ) {
-    const refs = target === "live" ? liveUrlRefs.current : fileUrlRefs.current;
-    const setRawUrl =
-      target === "live" ? setLiveRawAudioUrl : setFileRawAudioUrl;
-    const setCleanUrl =
-      target === "live" ? setLiveCleanAudioUrl : setFileCleanAudioUrl;
+  const recentSessions = useMemo(() => sessions.slice(0, 3), [sessions]);
+  const latestSession = sessions[0] ?? null;
+  const displayRun = currentRun;
 
-    if (refs.raw) URL.revokeObjectURL(refs.raw);
-    if (refs.clean) URL.revokeObjectURL(refs.clean);
-
-    refs.raw = rawUrl;
-    refs.clean = cleanUrl;
-    setRawUrl(rawUrl);
-    setCleanUrl(cleanUrl);
+  async function copyToClipboard(value: string) {
+    if (!value.trim()) return;
+    await navigator.clipboard.writeText(value);
   }
 
-  function exportWavUrl(audio: Float32Array) {
-    return URL.createObjectURL(encodeWavFromFloat32(audio, 16000));
-  }
-
-  function downloadAudioUrl(url: string, prefix: string) {
-    if (!url) return;
-
+  function downloadMarkdown(session: TranscriptSession) {
+    const content = exportTranscriptSessionMarkdown(session);
+    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${prefix}-${Date.now()}.wav`;
+    link.download = `${session.title.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.md`;
     document.body.appendChild(link);
     link.click();
     link.remove();
+    URL.revokeObjectURL(url);
   }
 
-  function getSpeechCleanupPreset(source: "microphone" | "file") {
-    const isFile = source === "file";
-
-    return {
-      ...DEFAULT_NOISE_OPTIONS,
-      lowCutHz: isFile ? 120 : 110,
-      highCutHz: isFile ? 6200 : 7200,
-      gateStrength: isFile ? 0.8 : 0.72,
-      noiseFloor: isFile ? 0.01 : 0.012,
-      estimatedVoices: 1,
-      focusStrength: isFile ? 0.94 : 0.88,
-      mode: isFile ? ("music-removal" as const) : ("voice-isolation" as const),
-      processingSpeed: "quality" as const,
-    };
-  }
-
-  function saveSession(input: {
-    transcript: string;
-    source: "microphone" | "file";
-    engine: "local" | "browser" | "file";
-    fileName?: string;
-    durationLabel?: string;
-  }) {
+  async function persistRun(
+    assetName: string,
+    source: "microphone" | "file",
+    processed: ProcessedSpeechAsset,
+  ) {
     const { nextSessions } = appendTranscriptSession({
-      ...input,
+      transcript: processed.transcript,
+      source,
+      engine: mapEngine(source),
       modelId: preferences.modelId,
+      fileName: source === "file" ? assetName : undefined,
+      summaryText: processed.summaryText,
+      summaryLines: processed.summaryLines,
+      englishScore: processed.englishScore,
+      scene: processed.scene,
+      modelChain: processed.modelChain,
+      backendSessionId: processed.response.session_id,
+      summaryModel: processed.response.summary_model,
+      durationSec: processed.response.duration_sec,
+      downloadUrls: processed.downloadUrls,
     });
 
     setSessions(nextSessions);
   }
 
-  function createRecognition(): SpeechRecognition {
-    const SpeechRecognitionClass =
-      window.SpeechRecognition || window.webkitSpeechRecognition;
-
-    if (!SpeechRecognitionClass) {
-      throw new Error("This browser does not support Web Speech API.");
-    }
-
-    const recognition = new SpeechRecognitionClass();
-    recognition.lang = "en-US";
-    recognition.interimResults = true;
-    recognition.continuous = true;
-
-    recognition.onresult = (event) => {
-      let transcript = "";
-      for (let index = 0; index < event.results.length; index += 1) {
-        transcript += event.results[index][0].transcript;
-      }
-      setLiveText(transcript.trim());
-    };
-
-    recognition.onerror = (event) => {
-      if (event.error === "network") {
-        setErrorText(
-          "Browser speech service unavailable. Falling back to local recording.",
-        );
-        recognition.stop();
-        void startLocalRecording();
-        return;
-      }
-
-      setErrorText(micErrorMessage(event.error));
-      setLiveStatus("idle");
-    };
-
-    recognition.onend = () => {
-      if (mediaRecorderRef.current?.state === "recording") return;
-
-      if (stopRequestedRef.current) {
-        const transcript = liveTextRef.current.trim();
-        if (transcript) {
-          saveSession({
-            transcript,
-            source: "microphone",
-            engine: "browser",
-            durationLabel: "browser live capture",
-          });
-        }
-      }
-
-      stopRequestedRef.current = false;
-      setLiveStatus("idle");
-    };
-
-    return recognition;
-  }
-
-  async function transcribeBlob(blob: Blob, engine: "local" | "browser") {
-    setLiveStatus("transcribing");
+  async function processAsset(
+    asset: Blob,
+    assetName: string,
+    source: "microphone" | "file",
+  ) {
+    setStatus("processing");
+    setFileStatus(source === "file" ? "processing" : fileStatus);
+    setErrorText("");
 
     try {
-      const audio = await decodeToMonoFloat32(
-        await blob.arrayBuffer(),
-        16000,
-        preferences.smartCleanup,
-      );
-      const cleanedAudio = reduceNoiseFloat32(
-        audio,
-        16000,
-        getSpeechCleanupPreset("microphone"),
-      );
-      replaceAudioUrls("live", exportWavUrl(audio), exportWavUrl(cleanedAudio));
-      const text = await transcribeFloat32(audio, {
+      const processed = await processSpeechAsset(asset, assetName, {
         modelId: preferences.modelId,
       });
 
-      setLiveText(text);
+      setCurrentRun(processed);
+      await persistRun(assetName, source, processed);
 
-      if (text.trim()) {
-        saveSession({
-          transcript: text,
-          source: "microphone",
-          engine,
-          durationLabel:
-            engine === "local" ? "local fallback capture" : "browser capture",
-        });
+      if (source === "file") {
+        setFileStatus("idle");
+        setFileName(`${assetName} (${readDuration(asset as File)})`);
       }
     } catch (error) {
       setErrorText(
-        error instanceof Error
-          ? `Microphone transcription failed: ${error.message}`
-          : "Microphone transcription failed.",
+        error instanceof Error ? error.message : "Speech processing failed.",
       );
+      setFileStatus("idle");
     } finally {
-      setLiveStatus("idle");
+      setStatus("idle");
     }
   }
 
-  async function startLocalRecording() {
+  async function startRecording() {
     if (
       !navigator.mediaDevices?.getUserMedia ||
       typeof MediaRecorder === "undefined"
     ) {
-      setErrorText(
-        "Local microphone recording is not supported in this browser.",
-      );
-      setLiveStatus("idle");
+      setErrorText("Microphone recording is not supported in this browser.");
       return;
     }
 
     if (mediaRecorderRef.current?.state === "recording") return;
 
     setErrorText("");
-    setLiveStatus("starting");
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -345,135 +180,52 @@ export function StudioClient() {
         const chunks = mediaChunksRef.current;
         mediaChunksRef.current = [];
 
-        const fullBlob = new Blob(chunks, { type: "audio/webm" });
+        const blob = new Blob(chunks, { type: "audio/webm" });
         mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
         mediaStreamRef.current = null;
         mediaRecorderRef.current = null;
 
-        if (fullBlob.size > 0) {
-          void transcribeBlob(fullBlob, "local");
+        if (blob.size > 0) {
+          void processAsset(
+            blob,
+            `microphone-${Date.now()}.webm`,
+            "microphone",
+          );
         } else {
-          setLiveStatus("idle");
+          setStatus("idle");
         }
       };
 
       recorder.start();
-      setLiveStatus("recording");
+      setStatus("recording");
     } catch (error) {
       setErrorText(
         error instanceof Error
-          ? `Unable to start local microphone mode: ${error.message}`
-          : "Unable to start local microphone mode.",
+          ? `Unable to start microphone: ${error.message}`
+          : "Unable to start microphone.",
       );
-      setLiveStatus("idle");
+      setStatus("idle");
     }
   }
 
-  function startListening() {
-    setErrorText("");
-    stopRequestedRef.current = false;
-
-    if (micEngine === "local") {
-      void startLocalRecording();
-      return;
-    }
-
-    try {
-      const recognition = createRecognition();
-      recognitionRef.current = recognition;
-      recognition.start();
-      setLiveStatus("recording");
-    } catch (error) {
-      void startLocalRecording();
-      setErrorText(
-        error instanceof Error
-          ? `${error.message} Falling back to local recording.`
-          : "Unable to start browser speech service. Falling back to local recording.",
-      );
-    }
-  }
-
-  function stopListening() {
-    stopRequestedRef.current = true;
-    recognitionRef.current?.stop();
-
+  function stopRecording() {
     if (mediaRecorderRef.current?.state === "recording") {
-      setLiveStatus("stopping");
       mediaRecorderRef.current.stop();
-      return;
     }
-
-    setLiveStatus("idle");
   }
 
-  async function transcribeFile(event: ChangeEvent<HTMLInputElement>) {
+  async function onUpload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
 
-    setErrorText("");
-    setFileText("");
     setFileName(`${file.name} (${readDuration(file)})`);
-    setFileStatus("preparing");
-
-    try {
-      const audio = await decodeToMonoFloat32(
-        await file.arrayBuffer(),
-        16000,
-        preferences.smartCleanup,
-      );
-      const cleanedAudio = reduceNoiseFloat32(
-        audio,
-        16000,
-        getSpeechCleanupPreset("file"),
-      );
-      replaceAudioUrls("file", exportWavUrl(audio), exportWavUrl(cleanedAudio));
-      setFileStatus("transcribing");
-
-      const text = await transcribeFloat32(audio, {
-        modelId: preferences.modelId,
-      });
-
-      setFileText(text);
-      setFileStatus("done");
-
-      if (text.trim()) {
-        saveSession({
-          transcript: text,
-          source: "file",
-          engine: "file",
-          fileName: file.name,
-          durationLabel: readDuration(file),
-        });
-      }
-    } catch (error) {
-      setFileStatus("idle");
-      setErrorText(
-        error instanceof Error
-          ? `File transcription failed: ${error.message}`
-          : "File transcription failed.",
-      );
-    }
+    setFileStatus("processing");
+    await processAsset(file, file.name, "file");
   }
 
-  async function copyToClipboard(value: string) {
-    if (!value.trim()) return;
-    await navigator.clipboard.writeText(value);
-    setCopyState("copied");
-    window.setTimeout(() => setCopyState("idle"), 1200);
-  }
-
-  function downloadMarkdown(session: TranscriptSession) {
-    const content = exportTranscriptSessionMarkdown(session);
-    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${session.title.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }
+  const transcriptForDisplay = displayRun
+    ? formatTranscriptForDisplay(displayRun.transcript) || displayRun.transcript
+    : "";
 
   return (
     <MotionPage>
@@ -485,17 +237,18 @@ export function StudioClient() {
                 <Badge className="w-fit" variant="success">
                   Speech Studio
                 </Badge>
-                <Badge variant="warning">Noise cleanup on</Badge>
-                <Badge variant="default">Whisper Small</Badge>
-                <Badge variant="default">GitHub + Hugging Face ready</Badge>
+                <Badge variant="warning">DeepFilterNet2 + Whisper</Badge>
+                <Badge variant="default">Backend summary + scoring</Badge>
+                <Badge variant="default">Anime-inspired scene export</Badge>
               </div>
               <CardTitle className="mt-2 text-3xl sm:text-4xl">
-                Capture speech, reduce noise, and save every session.
+                Capture speech, denoise it, and keep the analysis in one place.
               </CardTitle>
               <CardDescription className="max-w-3xl text-base">
-                Use a stronger Whisper model, smart cleanup, and automatic
-                session saving so your transcripts stay organized for hackathon
-                demos.
+                The microphone and file flows both go through the speech
+                enhancement backend, so the cleaned audio, original audio,
+                transcript, summary, English score, and model chain stay
+                aligned.
               </CardDescription>
             </CardHeader>
           </Card>
@@ -505,45 +258,28 @@ export function StudioClient() {
           <section className="grid gap-5 lg:grid-cols-2">
             <Card>
               <CardHeader>
-                <CardTitle>Real-time Microphone</CardTitle>
+                <CardTitle>Microphone Session</CardTitle>
                 <CardDescription>
-                  Local recording stays reliable even when browser speech
-                  services fail.
+                  Record once, then send the capture to the backend for denoise,
+                  transcription, summarization, and scoring.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant={micEngine === "local" ? "default" : "secondary"}
-                    size="sm"
-                    onClick={() => setMicEngine("local")}
-                  >
-                    Local Whisper
-                  </Button>
-                  <Button
-                    variant={micEngine === "browser" ? "default" : "secondary"}
-                    size="sm"
-                    onClick={() => setMicEngine("browser")}
-                  >
-                    Browser API
-                  </Button>
-                </div>
-
                 <div className="flex flex-wrap items-center gap-3">
                   <Button
-                    onClick={isListening ? stopListening : startListening}
-                    variant={isListening ? "destructive" : "default"}
+                    onClick={
+                      status === "recording" ? stopRecording : startRecording
+                    }
+                    variant={status === "recording" ? "destructive" : "default"}
                     className="min-w-44"
-                    disabled={isBusy && !isListening}
+                    disabled={status === "processing"}
                   >
-                    {liveStatus === "starting" || liveStatus === "stopping" ? (
+                    {status === "processing" ? (
                       <>
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                        {liveStatus === "starting"
-                          ? "Preparing mic..."
-                          : "Stopping..."}
+                        Processing...
                       </>
-                    ) : isListening ? (
+                    ) : status === "recording" ? (
                       <>
                         <MicOff className="mr-2 h-4 w-4" />
                         Stop Recording
@@ -556,89 +292,67 @@ export function StudioClient() {
                     )}
                   </Button>
 
-                  <Badge variant={isListening ? "success" : "default"}>
-                    {isListening ? "Recording" : liveStatus}
+                  <Badge
+                    variant={status === "recording" ? "success" : "default"}
+                  >
+                    {status === "recording" ? "Recording" : status}
                   </Badge>
 
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => copyToClipboard(liveText)}
-                    disabled={!liveText.trim()}
+                    onClick={() =>
+                      copyToClipboard(displayRun?.transcript ?? "")
+                    }
+                    disabled={!displayRun?.transcript.trim()}
                   >
                     <Copy className="mr-2 h-4 w-4" />
-                    Copy live text
+                    Copy transcript
                   </Button>
                 </div>
 
                 <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm leading-6 whitespace-pre-wrap">
-                  {liveStatus === "transcribing" ? (
+                  {status === "processing" ? (
                     <div className="flex items-center gap-2 text-(--muted)">
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Cleaning and transcribing audio...
+                      Uploading to the speech enhancement pipeline...
                     </div>
+                  ) : transcriptForDisplay ? (
+                    transcriptForDisplay
                   ) : (
-                    liveTranscript ||
-                    "Live speech will appear here in a cleaner, formatted block."
+                    "Your microphone transcript will appear here after processing."
                   )}
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-2 rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                    <p className="text-xs text-(--muted)">Original mic WAV</p>
-                    {liveRawAudioUrl ? (
-                      <>
-                        <audio
-                          controls
-                          src={liveRawAudioUrl}
-                          className="w-full"
-                        />
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            downloadAudioUrl(
-                              liveRawAudioUrl,
-                              "studio-mic-original",
-                            )
-                          }
-                        >
-                          <Download className="mr-2 h-4 w-4" /> Download
-                        </Button>
-                      </>
+                    <p className="text-xs text-(--muted)">Original audio</p>
+                    {displayRun?.downloadUrls.originalAudio ? (
+                      <audio
+                        controls
+                        src={displayRun.downloadUrls.originalAudio}
+                        className="w-full"
+                      />
                     ) : (
                       <p className="text-sm text-(--muted)">
-                        Capture audio to create the raw export.
+                        Capture audio to unlock the original export.
                       </p>
                     )}
                   </div>
                   <div className="space-y-2 rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
                     <p className="text-xs text-(--muted)">
-                      Reduced-noise mic WAV
+                      Reduced-noise audio
                     </p>
-                    {liveCleanAudioUrl ? (
-                      <>
-                        <audio
-                          controls
-                          src={liveCleanAudioUrl}
-                          className="w-full"
-                        />
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            downloadAudioUrl(
-                              liveCleanAudioUrl,
-                              "studio-mic-cleaned",
-                            )
-                          }
-                        >
-                          <Download className="mr-2 h-4 w-4" /> Download
-                        </Button>
-                      </>
+                    {displayRun?.downloadUrls.cleanedAudio ? (
+                      <audio
+                        controls
+                        src={displayRun.downloadUrls.cleanedAudio}
+                        className="w-full"
+                      />
                     ) : (
                       <p className="text-sm text-(--muted)">
-                        Clean export appears after processing.
+                        The cleaned export appears after the backend finishes
+                        processing.
                       </p>
                     )}
                   </div>
@@ -650,7 +364,8 @@ export function StudioClient() {
               <CardHeader>
                 <CardTitle>Audio File Upload</CardTitle>
                 <CardDescription>
-                  Whisper Small gives more stable results on noisy recordings.
+                  Drop in a noisy recording and let the backend return original
+                  audio, cleaned audio, transcript, summary, and scoring.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
@@ -661,86 +376,58 @@ export function StudioClient() {
                     type="file"
                     accept="audio/*"
                     className="hidden"
-                    onChange={transcribeFile}
+                    onChange={onUpload}
                   />
                 </label>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-(--muted)">
-                  <span>{fileName || "No file selected"}</span>
+                  <span>{fileName}</span>
                   <Badge
-                    variant={fileStatus === "done" ? "success" : "warning"}
+                    variant={
+                      fileStatus === "processing" ? "warning" : "success"
+                    }
                   >
                     {fileStatus}
                   </Badge>
                 </div>
 
                 <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm leading-6 whitespace-pre-wrap">
-                  {fileStatus === "transcribing" ? (
-                    <div className="flex items-center gap-2 text-(--muted)">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Formatting and saving transcript...
-                    </div>
-                  ) : (
-                    fileTranscript || "Transcript appears here after upload."
-                  )}
+                  {displayRun?.downloadUrls.cleanedAudio
+                    ? transcriptForDisplay ||
+                      "Transcript appears here after upload."
+                    : "Upload an audio file to generate the transcript and summary."}
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-2 rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                    <p className="text-xs text-(--muted)">Original file WAV</p>
-                    {fileRawAudioUrl ? (
-                      <>
-                        <audio
-                          controls
-                          src={fileRawAudioUrl}
-                          className="w-full"
-                        />
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            downloadAudioUrl(
-                              fileRawAudioUrl,
-                              "studio-file-original",
-                            )
-                          }
-                        >
-                          <Download className="mr-2 h-4 w-4" /> Download
-                        </Button>
-                      </>
+                    <p className="text-xs text-(--muted)">
+                      Original file audio
+                    </p>
+                    {displayRun?.downloadUrls.originalAudio ? (
+                      <audio
+                        controls
+                        src={displayRun.downloadUrls.originalAudio}
+                        className="w-full"
+                      />
                     ) : (
                       <p className="text-sm text-(--muted)">
-                        Upload audio to create the raw export.
+                        The original file preview appears after processing.
                       </p>
                     )}
                   </div>
                   <div className="space-y-2 rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
                     <p className="text-xs text-(--muted)">
-                      Reduced-noise file WAV
+                      Reduced-noise file audio
                     </p>
-                    {fileCleanAudioUrl ? (
-                      <>
-                        <audio
-                          controls
-                          src={fileCleanAudioUrl}
-                          className="w-full"
-                        />
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            downloadAudioUrl(
-                              fileCleanAudioUrl,
-                              "studio-file-cleaned",
-                            )
-                          }
-                        >
-                          <Download className="mr-2 h-4 w-4" /> Download
-                        </Button>
-                      </>
+                    {displayRun?.downloadUrls.cleanedAudio ? (
+                      <audio
+                        controls
+                        src={displayRun.downloadUrls.cleanedAudio}
+                        className="w-full"
+                      />
                     ) : (
                       <p className="text-sm text-(--muted)">
-                        Clean export appears after processing.
+                        The cleaned file preview appears after processing.
                       </p>
                     )}
                   </div>
@@ -751,62 +438,83 @@ export function StudioClient() {
         </MotionSection>
 
         <MotionSection delay={0.12}>
-          <Card>
-            <CardHeader>
-              <CardTitle>Session Summary</CardTitle>
-              <CardDescription>
-                The latest transcript is saved automatically and shown with
-                readable formatting.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
-              <div className="space-y-4">
-                {latestSession ? (
+          <section className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
+            <Card>
+              <CardHeader>
+                <CardTitle>Latest Analysis</CardTitle>
+                <CardDescription>
+                  Summary, English score, and a character-style scene generated
+                  from the newest processed transcript.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-5">
+                {displayRun ? (
                   <>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="success">{latestSession.source}</Badge>
-                      <Badge variant="warning">{latestSession.engine}</Badge>
-                      <Badge>{latestSession.modelId}</Badge>
+                      <Badge variant="success">
+                        {latestSession?.source ?? "processed"}
+                      </Badge>
+                      <Badge variant="warning">
+                        {latestSession?.engine ?? "backend"}
+                      </Badge>
+                      <Badge>
+                        {latestSession?.modelId ?? preferences.modelId}
+                      </Badge>
+                      {latestSession?.analysis.summaryModel ? (
+                        <Badge>{latestSession.analysis.summaryModel}</Badge>
+                      ) : null}
                     </div>
+
                     <div>
                       <p className="text-2xl font-semibold">
-                        {latestSession.title}
+                        {latestSession?.title ?? "Latest clip"}
                       </p>
                       <p className="text-sm text-(--muted)">
-                        {new Date(latestSession.createdAt).toLocaleString()}
+                        {latestSession
+                          ? new Date(latestSession.createdAt).toLocaleString()
+                          : "Waiting for the first processing run"}
                       </p>
                     </div>
 
-                    <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                       <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                        <p className="text-xs text-(--muted)">Words</p>
+                        <p className="text-xs text-(--muted)">Fluency</p>
                         <p className="text-2xl font-semibold">
-                          {latestSession.words}
+                          {formatScore(displayRun.englishScore.fluency)}
                         </p>
                       </div>
                       <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                        <p className="text-xs text-(--muted)">Cleanup</p>
+                        <p className="text-xs text-(--muted)">Vocabulary</p>
                         <p className="text-2xl font-semibold">
-                          {preferences.smartCleanup ? "On" : "Off"}
+                          {formatScore(displayRun.englishScore.vocabulary)}
                         </p>
                       </div>
                       <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                        <p className="text-xs text-(--muted)">File</p>
-                        <p className="text-base font-semibold">
-                          {latestSession.fileName || "Live microphone"}
+                        <p className="text-xs text-(--muted)">Communication</p>
+                        <p className="text-2xl font-semibold">
+                          {formatScore(displayRun.englishScore.communication)}
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                        <p className="text-xs text-(--muted)">Overall</p>
+                        <p className="text-2xl font-semibold">
+                          {formatScore(displayRun.englishScore.overall)}
                         </p>
                       </div>
                     </div>
 
                     <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm leading-6 whitespace-pre-wrap">
-                      {latestTranscript}
+                      {transcriptForDisplay ||
+                        "Transcript appears here after processing."}
                     </div>
 
                     <div className="space-y-2">
-                      <p className="text-sm font-semibold">Summary</p>
+                      <p className="text-sm font-semibold">
+                        Transcript summary
+                      </p>
                       <ul className="space-y-2 text-sm text-(--muted)">
-                        {latestSession.summary.length > 0 ? (
-                          latestSession.summary.map((line) => (
+                        {displayRun.summaryLines.length > 0 ? (
+                          displayRun.summaryLines.map((line) => (
                             <li
                               key={line}
                               className="rounded-lg border border-(--stroke) bg-[#fbf8f2] px-3 py-2"
@@ -822,103 +530,125 @@ export function StudioClient() {
                       </ul>
                     </div>
 
+                    <div className="space-y-2">
+                      <p className="text-sm font-semibold">Anime-style scene</p>
+                      <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm leading-6 text-(--muted)">
+                        <p className="font-semibold text-foreground">
+                          {displayRun.scene.format} • {displayRun.scene.mood}
+                        </p>
+                        <p className="mt-1">{displayRun.scene.narrative}</p>
+                        <p className="mt-1">
+                          Cast: {displayRun.scene.characters.join(", ")}
+                        </p>
+                        <p className="mt-1">
+                          Setting: {displayRun.scene.environment}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <p className="text-sm font-semibold">Model chain</p>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        {displayRun.modelChain.map((item) => (
+                          <div
+                            key={`${item.role}-${item.name}`}
+                            className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
+                          >
+                            <p className="text-xs text-(--muted)">
+                              {item.role}
+                            </p>
+                            <p className="font-semibold">{item.name}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap gap-2">
                       <Button
                         variant="secondary"
                         onClick={() =>
                           copyToClipboard(
-                            exportTranscriptSessionMarkdown(latestSession),
+                            exportTranscriptSessionMarkdown(latestSession!),
                           )
                         }
+                        disabled={!latestSession}
                       >
                         <Copy className="mr-2 h-4 w-4" />
-                        Copy GitHub-ready markdown
+                        Copy markdown
                       </Button>
                       <Button
                         variant="secondary"
-                        onClick={() => downloadMarkdown(latestSession)}
+                        onClick={() =>
+                          latestSession && downloadMarkdown(latestSession)
+                        }
+                        disabled={!latestSession}
                       >
                         <Download className="mr-2 h-4 w-4" />
                         Download markdown
                       </Button>
-                      <a
-                        href="https://github.com"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center justify-center rounded-xl border border-(--stroke) bg-(--card) px-4 py-2 text-sm font-semibold text-foreground transition-colors hover:bg-[#fff6eb]"
-                      >
-                        <Code2 className="mr-2 h-4 w-4" />
-                        GitHub workflow
-                        <ArrowUpRight className="ml-2 h-4 w-4" />
-                      </a>
+                      {displayRun.downloadUrls.transcript ? (
+                        <a
+                          href={displayRun.downloadUrls.transcript}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center justify-center rounded-xl border border-(--stroke) bg-(--card) px-4 py-2 text-sm font-semibold text-foreground transition-colors hover:bg-[#fff6eb]"
+                        >
+                          <Sparkles className="mr-2 h-4 w-4" />
+                          Open transcript
+                          <ArrowUpRight className="ml-2 h-4 w-4" />
+                        </a>
+                      ) : null}
                     </div>
                   </>
                 ) : (
                   <div className="rounded-xl border border-dashed border-(--stroke) bg-[#fbf8f2] p-5 text-sm text-(--muted)">
-                    Your latest transcript will appear here once recording or
-                    file transcription finishes.
+                    Your latest transcript will appear here once the microphone
+                    or file upload finishes.
                   </div>
                 )}
-              </div>
+              </CardContent>
+            </Card>
 
-              <div className="space-y-4">
-                <Card className="border-[#d9e8ff] bg-[#eef5ff]">
-                  <CardContent className="space-y-2 p-4">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-[#1c4b8c]">
-                      <Sparkles className="h-4 w-4" />
-                      Hackathon features
-                    </div>
-                    <p className="text-sm text-[#365b8a]">
-                      Noise cleanup, auto-save, markdown export, and model
-                      control keep the demo polished and practical.
-                    </p>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Recent Sessions</CardTitle>
-                    <CardDescription>
-                      The newest saved sessions are stored locally for the
-                      history view.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    {hydrated && recentSessions.length > 0 ? (
-                      recentSessions.map((session) => (
-                        <div
-                          key={session.id}
-                          className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div>
-                              <p className="font-semibold">{session.title}</p>
-                              <p className="text-xs text-(--muted)">
-                                {session.source} • {session.words} words •{" "}
-                                {new Date(
-                                  session.createdAt,
-                                ).toLocaleDateString()}
-                              </p>
-                            </div>
-                            <Badge variant="default">{session.engine}</Badge>
-                          </div>
-                          <p className="mt-2 text-sm text-(--muted)">
-                            {session.summary[0] ||
-                              "Saved transcript available in History."}
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Sessions</CardTitle>
+                <CardDescription>
+                  The newest saved sessions are stored locally for the history
+                  view.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {hydrated && recentSessions.length > 0 ? (
+                  recentSessions.map((session) => (
+                    <div
+                      key={session.id}
+                      className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="font-semibold">{session.title}</p>
+                          <p className="text-xs text-(--muted)">
+                            {session.source} • {session.words} words •{" "}
+                            {new Date(session.createdAt).toLocaleDateString()}
                           </p>
                         </div>
-                      ))
-                    ) : (
-                      <div className="rounded-xl border border-dashed border-(--stroke) bg-[#fbf8f2] p-4 text-sm text-(--muted)">
-                        No saved sessions yet. Record audio or upload a file to
-                        build the history.
+                        <Badge variant="default">{session.modelId}</Badge>
                       </div>
-                    )}
-                  </CardContent>
-                </Card>
-              </div>
-            </CardContent>
-          </Card>
+                      <p className="mt-2 text-sm text-(--muted)">
+                        {session.analysis?.summaryLines?.[0] ||
+                          session.summary?.[0] ||
+                          "Saved transcript available in History."}
+                      </p>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-sm text-(--muted)">
+                    No saved sessions yet.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          </section>
         </MotionSection>
 
         {errorText ? (
@@ -926,17 +656,6 @@ export function StudioClient() {
             <Card className="border-[#efc2b8] bg-[#ffefeb]">
               <CardContent className="p-4 text-sm text-[#982f1e]">
                 {errorText}
-              </CardContent>
-            </Card>
-          </MotionSection>
-        ) : null}
-
-        {copyState === "copied" ? (
-          <MotionSection delay={0.2}>
-            <Card className="border-[#cde8d6] bg-[#eefaf1]">
-              <CardContent className="p-4 text-sm text-[#1e6a36]">
-                Markdown copied. Paste it into GitHub, Notion, or Hugging Face
-                model notes.
               </CardContent>
             </Card>
           </MotionSection>

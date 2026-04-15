@@ -175,6 +175,18 @@ export default function SettingsPage() {
                   </a>
                 </div>
 
+                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4">
+                  <div className="flex items-center gap-2 text-sm font-semibold">
+                    <Sparkles className="h-4 w-4" />
+                    Backend model chain
+                  </div>
+                  <p className="mt-2 text-sm text-(--muted)">
+                    DeepFilterNet2 cleans the audio, Whisper handles speech
+                    recognition, and the summarizer condenses the refined
+                    transcript before the result is stored in history.
+                  </p>
+                </div>
+
                 <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm text-(--muted)">
                   <p className="font-semibold text-foreground">
                     Designed for a polished demo loop

@@ -13,41 +13,49 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { MotionPage, MotionSection } from "@/components/ui/motion";
+import { loadNoiseSessions } from "@/lib/speech/noise-store";
+import { formatTranscriptForDisplay } from "@/lib/speech/text";
 import {
   exportTranscriptSessionMarkdown,
   loadTranscriptSessions,
   type TranscriptSession,
 } from "@/lib/speech/store";
-import { loadNoiseSessions } from "@/lib/speech/noise-store";
-import { formatTranscriptForDisplay } from "@/lib/speech/text";
-import { MotionPage, MotionSection } from "@/components/ui/motion";
 
 export function HistoryClient() {
   const [query, setQuery] = useState("");
-  const [sessions] = useState<TranscriptSession[]>(() => {
-    return loadTranscriptSessions();
-  });
+  const [sessions] = useState<TranscriptSession[]>(() =>
+    loadTranscriptSessions(),
+  );
   const [noiseSessions] = useState(() => loadNoiseSessions());
   const latestNoiseSession = noiseSessions[0];
-
-  function formatSessionField(value: unknown, fallback: string) {
-    if (typeof value !== "string" || value.trim().length === 0) {
-      return fallback;
-    }
-    return value.replace(/-/g, " ");
-  }
 
   const filteredSessions = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     if (!normalizedQuery) return sessions;
 
     return sessions.filter((session) => {
-      return (
-        session.title.toLowerCase().includes(normalizedQuery) ||
-        session.transcript.toLowerCase().includes(normalizedQuery) ||
-        session.source.toLowerCase().includes(normalizedQuery) ||
-        session.engine.toLowerCase().includes(normalizedQuery)
-      );
+      const analysisText = [
+        session.analysis.summaryText,
+        session.analysis.scene?.format,
+        session.analysis.scene?.mood,
+        session.analysis.scene?.environment,
+        session.analysis.englishScore.communicationLevelLabel,
+        session.analysis.modelChain.map((item) => item.name).join(" "),
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      return [
+        session.title,
+        session.transcript,
+        session.source,
+        session.engine,
+        analysisText,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(normalizedQuery);
     });
   }, [query, sessions]);
 
@@ -83,8 +91,8 @@ export function HistoryClient() {
                 Saved transcription sessions
               </CardTitle>
               <CardDescription>
-                Every recording and file upload is stored locally as readable
-                content for review, export, and hackathon demos.
+                Every processed clip now preserves the summary, score, model
+                chain, and scene profile in local history.
               </CardDescription>
             </CardHeader>
           </Card>
@@ -105,7 +113,7 @@ export function HistoryClient() {
                   id="history-search"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search by transcript, source, or engine"
+                  placeholder="Search by transcript, summary, model, or scene"
                 />
               </div>
             </CardContent>
@@ -122,46 +130,74 @@ export function HistoryClient() {
                   {latestNoiseSession.source}
                 </CardDescription>
               </CardHeader>
-              <CardContent className="grid gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">SNR gain</p>
-                  <p className="text-xl font-semibold">
-                    {latestNoiseSession.metrics.snrGainDb.toFixed(2)} dB
-                  </p>
+              <CardContent className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                    <p className="text-xs text-(--muted)">SNR gain</p>
+                    <p className="text-xl font-semibold">
+                      {latestNoiseSession.metrics.snrGainDb.toFixed(2)} dB
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                    <p className="text-xs text-(--muted)">Peak reduction</p>
+                    <p className="text-xl font-semibold">
+                      {latestNoiseSession.metrics.peakReductionPercent.toFixed(
+                        1,
+                      )}
+                      %
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                    <p className="text-xs text-(--muted)">Duration</p>
+                    <p className="text-xl font-semibold">
+                      {latestNoiseSession.durationSec.toFixed(1)}s
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                    <p className="text-xs text-(--muted)">Speakers</p>
+                    <p className="text-xl font-semibold">
+                      {latestNoiseSession.scene?.speakerCount ??
+                        latestNoiseSession.options.estimatedVoices}
+                    </p>
+                  </div>
                 </div>
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">Peak reduction</p>
-                  <p className="text-xl font-semibold">
-                    {latestNoiseSession.metrics.peakReductionPercent.toFixed(1)}
-                    %
+
+                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm text-(--muted)">
+                  <p className="font-semibold text-foreground">
+                    {latestNoiseSession.scene?.format ||
+                      formatSessionField(
+                        latestNoiseSession.focusMode,
+                        "target voice",
+                      )}
+                    {latestNoiseSession.scene
+                      ? ` • ${latestNoiseSession.scene.mood}`
+                      : ""}
                   </p>
+                  <p className="mt-1">
+                    {latestNoiseSession.summaryText ||
+                      "The latest run is available, but no transcript summary was stored yet."}
+                  </p>
+                  {latestNoiseSession.scene ? (
+                    <p className="mt-1">
+                      Cast: {latestNoiseSession.scene.characters.join(", ")} •
+                      Environment: {latestNoiseSession.scene.environment}
+                    </p>
+                  ) : null}
                 </div>
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
-                  <p className="text-xs text-(--muted)">Duration</p>
-                  <p className="text-xl font-semibold">
-                    {latestNoiseSession.durationSec.toFixed(1)}s
-                  </p>
-                </div>
-                <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3 sm:col-span-3">
-                  <p className="text-xs text-(--muted)">Voice isolation</p>
-                  <p className="text-base font-semibold capitalize">
-                    {formatSessionField(
-                      latestNoiseSession.focusMode,
-                      "target voice",
-                    )}{" "}
-                    • {formatSessionField(latestNoiseSession.mode, "balanced")}{" "}
-                    •{" "}
-                    {formatSessionField(
-                      latestNoiseSession.processingSpeed,
-                      "normal",
-                    )}
-                  </p>
-                  <p className="mt-1 text-xs text-(--muted)">
-                    {latestNoiseSession.options.estimatedVoices} estimated
-                    voice(s) • music removal and surrounding-noise suppression
-                    tuned for the current preset
-                  </p>
-                </div>
+
+                {latestNoiseSession.modelChain?.length ? (
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    {latestNoiseSession.modelChain.map((item) => (
+                      <div
+                        key={`${item.role}-${item.name}`}
+                        className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
+                      >
+                        <p className="text-xs text-(--muted)">{item.role}</p>
+                        <p className="font-semibold">{item.name}</p>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
           </MotionSection>
@@ -174,6 +210,8 @@ export function HistoryClient() {
                 const formatted =
                   formatTranscriptForDisplay(session.transcript) ||
                   session.transcript;
+                const score = session.analysis.englishScore;
+                const scene = session.analysis.scene;
 
                 return (
                   <Card key={session.id}>
@@ -182,6 +220,9 @@ export function HistoryClient() {
                         <Badge variant="success">{session.source}</Badge>
                         <Badge variant="warning">{session.engine}</Badge>
                         <Badge>{session.modelId}</Badge>
+                        {session.analysis.summaryModel ? (
+                          <Badge>{session.analysis.summaryModel}</Badge>
+                        ) : null}
                       </div>
                       <CardTitle className="mt-2 text-2xl">
                         {session.title}
@@ -193,27 +234,88 @@ export function HistoryClient() {
                       </CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
+                      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                        <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                          <p className="text-xs text-(--muted)">Fluency</p>
+                          <p className="text-xl font-semibold">
+                            {score.fluency}
+                          </p>
+                        </div>
+                        <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                          <p className="text-xs text-(--muted)">Vocabulary</p>
+                          <p className="text-xl font-semibold">
+                            {score.vocabulary}
+                          </p>
+                        </div>
+                        <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                          <p className="text-xs text-(--muted)">
+                            Communication
+                          </p>
+                          <p className="text-xl font-semibold">
+                            {score.communication}
+                          </p>
+                        </div>
+                        <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3">
+                          <p className="text-xs text-(--muted)">Overall</p>
+                          <p className="text-xl font-semibold">
+                            {score.overall}
+                          </p>
+                        </div>
+                      </div>
+
                       <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-4 text-sm leading-6 whitespace-pre-wrap">
                         {formatted}
                       </div>
 
-                      <div className="space-y-2">
-                        <p className="text-sm font-semibold">Summary</p>
-                        <div className="flex flex-wrap gap-2">
-                          {session.summary.length > 0 ? (
-                            session.summary.map((line) => (
-                              <span
-                                key={line}
-                                className="rounded-full border border-(--stroke) bg-[#fbf8f2] px-3 py-1 text-xs text-(--muted)"
-                              >
-                                {line}
+                      <div className="grid gap-3 lg:grid-cols-2">
+                        <div className="space-y-2">
+                          <p className="text-sm font-semibold">Summary</p>
+                          <div className="flex flex-wrap gap-2">
+                            {session.summary.length > 0 ? (
+                              session.summary.map((line) => (
+                                <span
+                                  key={line}
+                                  className="rounded-full border border-(--stroke) bg-[#fbf8f2] px-3 py-1 text-xs text-(--muted)"
+                                >
+                                  {line}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="rounded-full border border-(--stroke) bg-[#fbf8f2] px-3 py-1 text-xs text-(--muted)">
+                                No summary available
                               </span>
-                            ))
-                          ) : (
-                            <span className="rounded-full border border-(--stroke) bg-[#fbf8f2] px-3 py-1 text-xs text-(--muted)">
-                              No summary available
-                            </span>
-                          )}
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <p className="text-sm font-semibold">Scene</p>
+                          <div className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3 text-sm text-(--muted)">
+                            <p className="font-semibold text-foreground">
+                              {scene.format} • {scene.mood}
+                            </p>
+                            <p className="mt-1">{scene.narrative}</p>
+                            <p className="mt-1">
+                              Cast: {scene.characters.join(", ")}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <p className="text-sm font-semibold">Model chain</p>
+                        <div className="grid gap-2 sm:grid-cols-3">
+                          {session.analysis.modelChain.map((item) => (
+                            <div
+                              key={`${item.role}-${item.name}`}
+                              className="rounded-xl border border-(--stroke) bg-[#fbf8f2] p-3"
+                            >
+                              <p className="text-xs text-(--muted)">
+                                {item.role}
+                              </p>
+                              <p className="font-semibold">{item.name}</p>
+                            </div>
+                          ))}
                         </div>
                       </div>
 
@@ -250,4 +352,11 @@ export function HistoryClient() {
       </div>
     </MotionPage>
   );
+}
+
+function formatSessionField(value: unknown, fallback: string) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return fallback;
+  }
+  return value.replace(/-/g, " ");
 }

@@ -2,13 +2,21 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { AudioLines, Clock3, Home, Settings2, Waves } from "lucide-react";
+import {
+  AudioLines,
+  Clock3,
+  Home,
+  ScrollText,
+  Settings2,
+  Waves,
+} from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
 const nav = [
   { href: "/", label: "Home", icon: Home },
   { href: "/studio", label: "Studio", icon: AudioLines },
+  { href: "/summary", label: "Summary", icon: ScrollText },
   { href: "/noise", label: "Noise Lab", icon: Waves },
   { href: "/history", label: "History", icon: Clock3 },
   { href: "/settings", label: "Settings", icon: Settings2 },

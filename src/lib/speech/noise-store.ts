@@ -16,6 +16,36 @@ export interface NoiseSession {
   focusMode: "target-voice" | "conversation";
   mode: NoiseMode;
   processingSpeed: ProcessingSpeed;
+  summaryText?: string;
+  summaryLines?: string[];
+  transcript?: string;
+  englishScore?: {
+    fluency: number;
+    vocabulary: number;
+    communication: number;
+    overall: number;
+    communicationLevel: string;
+    communicationLevelLabel: string;
+    communicationLevelDescription: string;
+    feedback: string[];
+    focusAreas: string[];
+  };
+  scene?: {
+    speakerCount: number;
+    environment: string;
+    mood: string;
+    format: string;
+    characters: string[];
+    narrative: string;
+    prompt: string;
+  };
+  modelChain?: Array<{ name: string; role: string }>;
+  downloadUrls?: {
+    audio?: string;
+    originalAudio?: string;
+    cleanedAudio?: string;
+    transcript?: string;
+  };
 }
 
 const STORAGE_KEY = "echo-desk.noise-sessions.v1";
